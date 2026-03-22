@@ -21,10 +21,7 @@ Example: "The Great Gig in the Sky" —
   - Every piano beat: pulses on time
 """
 
-import json
 import math
-import os
-import re
 import threading
 import time
 import colorsys
@@ -50,10 +47,6 @@ SPOTIFY_ANALYSIS_URL    = "https://api.spotify.com/v1/audio-analysis/{track_id}"
 SPOTIFY_FEATURES_URL    = "https://api.spotify.com/v1/audio-features/{track_id}"
 SPOTIFY_TOKEN_URL       = "https://accounts.spotify.com/api/token"
 
-ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
-CLAUDE_MODEL             = "claude-sonnet-4-20250514"
-CLAUDE_REQUEST_TIMEOUT_S = 5.0
-
 DEFAULT_PERSONALITY: Dict[str, Any] = {
     "base_hue": 200.0,
     "peak_hue": 200.0,
@@ -71,101 +64,9 @@ def _smoothstep(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def normalize_personality(raw: Optional[dict]) -> Dict[str, Any]:
-    """Merge API / partial dict into a full personality with safe defaults."""
-    p = dict(DEFAULT_PERSONALITY)
-    if not raw:
-        return p
-    for k in DEFAULT_PERSONALITY:
-        if k in raw and raw[k] is not None:
-            p[k] = raw[k]
-    try:
-        p["base_hue"] = float(p["base_hue"]) % 360.0
-        p["peak_hue"] = float(p["peak_hue"]) % 360.0
-        p["saturation"] = max(0.0, min(1.0, float(p["saturation"])))
-        p["brightness_floor"] = int(max(40, min(120, int(p["brightness_floor"]))))
-        p["brightness_ceil"] = int(max(180, min(255, int(p["brightness_ceil"]))))
-        if p["brightness_ceil"] < p["brightness_floor"]:
-            p["brightness_ceil"] = p["brightness_floor"]
-        p["pulse_sensitivity"] = max(0.3, min(1.0, float(p["pulse_sensitivity"])))
-        arc = str(p.get("arc", "flat")).lower()
-        if arc not in ("slow_rise", "slow_fall", "flat", "peak_middle", "chaos"):
-            arc = "flat"
-        p["arc"] = arc
-        p["arc_duration_s"] = max(1, int(p.get("arc_duration_s", 180)))
-    except (TypeError, ValueError):
-        return dict(DEFAULT_PERSONALITY)
-    return p
-
-
-def _extract_json_object(text: str) -> str:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        raise ValueError("No JSON object in Claude response")
-    return text[start : end + 1]
-
-
-def fetch_claude_personality(title: str, artist: str) -> Dict[str, Any]:
-    """
-    One-shot Claude call for track personality JSON.
-    Uses CLAUDE_API_KEY from the environment (.env via dotenv).
-    """
-    api_key = os.environ.get("CLAUDE_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise RuntimeError("CLAUDE_API_KEY not set")
-
-    prompt = (
-        "You are a lighting director for a smart bulb. Given a song, return ONLY a JSON object "
-        "with no markdown, no explanation:\n"
-        "{\n"
-        '  "base_hue": 0-360,\n'
-        '  "peak_hue": 0-360,\n'
-        '  "saturation": 0.0-1.0,\n'
-        '  "brightness_floor": 40-120,\n'
-        '  "brightness_ceil": 180-255,\n'
-        '  "pulse_sensitivity": 0.3-1.0,\n'
-        '  "arc": "slow_rise" | "slow_fall" | "flat" | "peak_middle" | "chaos",\n'
-        '  "arc_duration_s": integer (full song duration in seconds)\n'
-        "}\n"
-        f"Song: {title} — {artist}"
-    )
-
-    resp = requests.post(
-        ANTHROPIC_MESSAGES_URL,
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": CLAUDE_MODEL,
-            "max_tokens": 1024,
-            "messages": [{"role": "user", "content": prompt}],
-        },
-        timeout=CLAUDE_REQUEST_TIMEOUT_S,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    print(data)
-    blocks = data.get("content") or []
-    text = ""
-    for b in blocks:
-        if isinstance(b, dict) and b.get("type") == "text":
-            text += b.get("text", "")
-    if not text.strip():
-        raise ValueError("Empty Claude response")
-    raw = json.loads(_extract_json_object(text))
-    return normalize_personality(raw)
-
-
 def compute_arc_hue(personality: Dict[str, Any], progress_ratio: float) -> Optional[float]:
     """
-    Hue from Claude arc over song progress (0..1). Returns None when arc is chaos (mic handles hue).
+    Hue from personality arc over song progress (0..1). Returns None when arc is chaos (mic handles hue).
     """
     pr = max(0.0, min(1.0, progress_ratio))
     arc = personality.get("arc", "flat")
@@ -286,6 +187,39 @@ def mood_to_hue(valence: float, energy: float) -> float:
         return 45.0  if energy > 0.6 else 300.0
 
 
+def personality_from_features(features: Dict[str, Any], track_duration_s: float) -> Dict[str, Any]:
+    """
+    Per-track palette + arc for Spotify+mic merge mode, derived only from Spotify audio features.
+    (Solo Spotify mode never used an LLM for bulb colour — it always used analysis + mood_to_hue.)
+    """
+    valence = float(features.get("valence", 0.5))
+    energy = float(features.get("energy", 0.5))
+    dance = float(features.get("danceability", 0.5))
+
+    hue = mood_to_hue(valence, energy)
+    p: Dict[str, Any] = dict(DEFAULT_PERSONALITY)
+    p["base_hue"] = hue
+    p["peak_hue"] = (hue + 22.0 + 38.0 * energy) % 360.0
+    p["saturation"] = max(0.35, min(0.92, 0.38 + energy * 0.48 + (1.0 - valence) * 0.1))
+    p["brightness_floor"] = int(max(40, min(120, 72 + int(28 * (1.0 - energy)))))
+    p["brightness_ceil"] = int(max(180, min(255, 192 + int(58 * energy))))
+    if p["brightness_ceil"] < p["brightness_floor"]:
+        p["brightness_ceil"] = p["brightness_floor"]
+    p["pulse_sensitivity"] = max(0.35, min(1.0, 0.42 + 0.38 * energy + 0.2 * dance))
+
+    if energy > 0.72 and dance > 0.65:
+        p["arc"] = "chaos"
+    elif energy > 0.62:
+        p["arc"] = "peak_middle"
+    elif energy < 0.34:
+        p["arc"] = "slow_rise"
+    else:
+        p["arc"] = "flat"
+
+    p["arc_duration_s"] = max(1, int(round(track_duration_s)))
+    return p
+
+
 def loudness_to_brightness(loudness_db: float,
                             min_db: float = -35.0,
                             max_db: float = 0.0) -> int:
@@ -390,7 +324,7 @@ class SpotifySync:
         self._running = False
         self._thread:  Optional[threading.Thread] = None
 
-        # Claude personality (MicSync reads self._personality via app-held reference)
+        # Spotify-feature personality (MicSync reads self._personality in combined mode)
         self._personality: Dict[str, Any] = dict(DEFAULT_PERSONALITY)
         self._track_duration_s: float = float(DEFAULT_PERSONALITY["arc_duration_s"])
 
@@ -527,18 +461,8 @@ class SpotifySync:
         if self.on_track_change:
             self.on_track_change(title, artists)
 
-        def _fetch_personality_bg() -> None:
-            try:
-                p = fetch_claude_personality(title, artists)
-                p["arc_duration_s"] = max(1, int(round(self._track_duration_s)))
-                self._personality = p
-                print("[SpotifySync] Claude personality loaded for this track")
-            except Exception as e:
-                print(f"[SpotifySync] Claude personality failed ({e}); using default neutral")
-                self._personality = dict(DEFAULT_PERSONALITY)
-                self._personality["arc_duration_s"] = max(1, int(round(self._track_duration_s)))
-
-        threading.Thread(target=_fetch_personality_bg, daemon=True).start()
+        self._personality = personality_from_features(self._features, self._track_duration_s)
+        print("[SpotifySync] Personality from audio features (valence / energy / danceability)")
 
     # ------------------------------------------------------------------
     # Inner loop — bulb driving
@@ -569,7 +493,7 @@ class SpotifySync:
         return max(0.0, min(1.0, position_s / dur))
 
     def _update_combined_shared(self, position_s: float) -> None:
-        """Claude-driven hue arc + saturation base; merged with mic in app."""
+        """Feature-driven hue arc + saturation base; merged with mic in app."""
         if not self._shared_bulb or not self._bulb_lock:
             return
         pers = self._personality

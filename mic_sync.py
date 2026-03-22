@@ -3,8 +3,8 @@ Microphone-reactive WiZ bulb: maps loudness → brightness and spectral centroid
 
 Requires: sounddevice, numpy. macOS will prompt for microphone access the first time.
 
-When combined with SpotifySync, mic owns brightness + pulse (FFT); hue arc comes from Claude
-via SpotifySync._personality and shared bulb state (merged in app at 8 Hz).
+When combined with SpotifySync, mic owns brightness + pulse (FFT); hue arc comes from
+SpotifySync._personality (audio features) and shared bulb state (merged in app at 8 Hz).
 """
 
 from __future__ import annotations

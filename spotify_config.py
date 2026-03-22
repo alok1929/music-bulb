@@ -10,8 +10,6 @@ Setup
 2. Create a Spotify app at https://developer.spotify.com/dashboard
    - Redirect URI: http://127.0.0.1:8888/callback (not "localhost")
 3. Run `python get_spotify_token.py` to obtain `SPOTIFY_REFRESH_TOKEN`, then add it to `.env`.
-
-Optional: `ANTHROPIC_API_KEY` or `CLAUDE_API_KEY` for personality-driven hue (see spotify_sync).
 """
 
 from __future__ import annotations
