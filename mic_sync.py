@@ -1,10 +1,15 @@
 """
-Microphone-reactive WiZ bulb: maps loudness → brightness and spectral centroid → hue.
+Microphone-reactive WiZ bulb.
 
-Requires: sounddevice, numpy. macOS will prompt for microphone access the first time.
+Silero VAD and YAMNet listen separately for speech and music. Music sets the
+hue from the spectrum. Speech runs the dimmer and washes the colour toward
+white. Talking over music keeps the music hue and lets the voice dip the lamp.
 
-When combined with SpotifySync, mic owns brightness + pulse (FFT); hue arc comes from
-SpotifySync._personality (audio features) and shared bulb state (merged in app at 8 Hz).
+Requires: sounddevice, numpy, onnxruntime. macOS will prompt for microphone
+access the first time.
+
+When combined with SpotifySync, Spotify still owns the hue arc. Speech on the
+mic washes that colour and takes brightness.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import numpy as np
 
+from scene_listen import SceneListener, light_from_scene
 from spotify_sync import DEFAULT_PERSONALITY, build_wiz_color
 
 if TYPE_CHECKING:
@@ -64,10 +70,11 @@ class MicSync:
         self._q: queue.Queue = queue.Queue(maxsize=6)
         self._smooth_rms = 0.0
         self._peak_env = 0.0
-        self._smooth_hue = 200.0
         self._last_send = 0.0
         self._prev_bass_norm = 0.0  # smoothed bass follower for delta / hits
         self._level_peak_trail = 0.02  # auto-gain: recent loudness ceiling (solo mode)
+        self._scene: Optional[SceneListener] = None
+        self._scene_label = ""
 
     def set_spotify_sync(self, spotify: Any) -> None:
         """When mic starts before Spotify, wire the engine after Spotify starts."""
@@ -99,13 +106,20 @@ class MicSync:
         self._running = True
         self._smooth_rms = 0.0
         self._peak_env = 0.0
-        self._smooth_hue = 200.0
         self._prev_bass_norm = 0.0
         self._level_peak_trail = 0.02
+        self._scene_label = ""
+        try:
+            self._scene = SceneListener()
+            self._scene.reset()
+        except Exception as e:
+            self._scene = None
+            print(f"[MicSync] Speech/music models unavailable ({e}); using loudness only")
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         mode = "combined" if self._combined_mode else "solo"
-        print(f"[MicSync] Started — microphone reactive ({mode}; grant mic access if prompted)")
+        ears = "Silero + YAMNet" if self._scene is not None else "loudness only"
+        print(f"[MicSync] Started — {ears} ({mode}; grant mic access if prompted)")
 
     def stop(self) -> None:
         self._running = False
@@ -174,30 +188,22 @@ class MicSync:
         norm = float(level / max(self._level_peak_trail, 1e-5))
         norm = float(np.clip(norm, 0.0, 1.0)) ** 0.82
 
-        w = np.hanning(len(mono))
-        mono_w = mono * w
-        spec = np.abs(np.fft.rfft(mono_w))
-        freqs = np.fft.rfftfreq(len(mono_w), 1.0 / self.sample_rate)
-        ssum = float(np.sum(spec)) + 1e-10
-        centroid = float(np.sum(spec * freqs) / ssum)
-        nyq = self.sample_rate / 2.0
-        hue_raw = (centroid / nyq) * 360.0
-        if not np.isfinite(hue_raw):
-            hue_raw = self._smooth_hue
-        self._smooth_hue = 0.48 * self._smooth_hue + 0.52 * hue_raw
-
-        x = min(1.0, norm * 1.08)
-        bri = int(18 + x * 237)
-        bri = max(18, min(255, bri))
-
-        sat = 0.38 + min(0.58, norm * 72.0)
+        spec, freqs = self._spectrum(mono)
+        scene = self._read_scene(mono)
+        if scene is None:
+            x = min(1.0, norm * 1.08)
+            bri = int(18 + x * 237)
+            params = build_wiz_color(200.0, 0.6, max(18, min(255, bri)))
+        else:
+            params = light_from_scene(
+                scene["speech"], scene["music"], spec, freqs, norm
+            )
+            self._note_label(params["label"], scene["speech"], scene["music"])
 
         now = time.time()
         if now - self._last_send < self.MIN_SEND_GAP_S:
             return
         self._last_send = now
-
-        params = build_wiz_color(self._smooth_hue % 360.0, sat, bri)
         self._send(params)
 
     def _process_block_combined(self, mono: np.ndarray) -> None:
@@ -238,6 +244,15 @@ class MicSync:
         sat_nudge = (mid - 0.33) * 0.22
         hue_nudge = (high - 0.33) * 28.0
 
+        scene = self._read_scene(mono)
+        if scene is not None and scene["label"] in ("speech", "speech+music"):
+            # Voice takes the dimmer and pulls Spotify's colour toward white.
+            voice = float(np.clip(norm * 1.4, 0.0, 1.0))
+            bri = int(max(floor_b, min(255, round(36 + voice * 219))))
+            sat_nudge = -0.55
+            hue_nudge = 0.0
+            self._note_label(scene["label"], scene["speech"], scene["music"])
+
         mic_hue_override: Optional[float] = None
         if arc == "chaos":
             hit = (
@@ -258,6 +273,28 @@ class MicSync:
                     self._shared_bulb["mic_hue_override"] = mic_hue_override
             else:
                 self._shared_bulb["mic_hue_override"] = None
+
+    def _spectrum(self, mono: np.ndarray):
+        w = np.hanning(len(mono))
+        spec = np.abs(np.fft.rfft(mono * w))
+        freqs = np.fft.rfftfreq(len(mono), 1.0 / self.sample_rate)
+        return spec, freqs
+
+    def _read_scene(self, mono: np.ndarray) -> Optional[dict]:
+        if self._scene is None:
+            return None
+        try:
+            return self._scene.push(mono, self.sample_rate)
+        except Exception as e:
+            print(f"[MicSync] Scene listen error: {e}")
+            self._scene = None
+            return None
+
+    def _note_label(self, label: str, speech: float, music: float) -> None:
+        if label == self._scene_label:
+            return
+        self._scene_label = label
+        print(f"[MicSync] {label}  speech={speech:.2f} music={music:.2f}")
 
     def _send(self, params: dict) -> None:
         try:

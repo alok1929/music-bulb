@@ -51,8 +51,8 @@ DEFAULT_PERSONALITY: Dict[str, Any] = {
     "base_hue": 200.0,
     "peak_hue": 200.0,
     "saturation": 0.65,
-    "brightness_floor": 90,
-    "brightness_ceil": 220,
+    "brightness_floor": 36,
+    "brightness_ceil": 255,
     "pulse_sensitivity": 0.6,
     "arc": "flat",
     "arc_duration_s": 180,
@@ -201,8 +201,8 @@ def personality_from_features(features: Dict[str, Any], track_duration_s: float)
     p["base_hue"] = hue
     p["peak_hue"] = (hue + 22.0 + 38.0 * energy) % 360.0
     p["saturation"] = max(0.35, min(0.92, 0.38 + energy * 0.48 + (1.0 - valence) * 0.1))
-    p["brightness_floor"] = int(max(40, min(120, 72 + int(28 * (1.0 - energy)))))
-    p["brightness_ceil"] = int(max(180, min(255, 192 + int(58 * energy))))
+    p["brightness_floor"] = int(max(26, min(70, 28 + int(30 * (1.0 - energy)))))
+    p["brightness_ceil"] = 255
     if p["brightness_ceil"] < p["brightness_floor"]:
         p["brightness_ceil"] = p["brightness_floor"]
     p["pulse_sensitivity"] = max(0.35, min(1.0, 0.42 + 0.38 * energy + 0.2 * dance))
@@ -221,26 +221,33 @@ def personality_from_features(features: Dict[str, Any], track_duration_s: float)
 
 
 def loudness_to_brightness(loudness_db: float,
-                            min_db: float = -35.0,
-                            max_db: float = 0.0) -> int:
-    """Map a loudness dB value to WiZ brightness (40–255), perceptual curve."""
+                            min_db: float = -30.0,
+                            max_db: float = -7.0) -> int:
+    """Map loudness dB to WiZ dimming. Typical segments sit near the top of a
+    -35..0 scale, so that range never left the bulb; this window reaches the
+    hardware floor (~10%) on quiet tails and full on peaks."""
     clamped = max(min_db, min(max_db, loudness_db))
     ratio = (clamped - min_db) / (max_db - min_db)
-    ratio = math.pow(ratio, 0.55)   # perceptual gamma
-    return int(40 + ratio * 215)
+    ratio = math.pow(ratio, 1.45)
+    return int(26 + ratio * 229)
 
 
 def build_wiz_color(hue_deg: float, saturation: float, brightness: int) -> dict:
-    """Convert HSV → WiZ r/g/b/brightness params."""
+    """Convert HSV → WiZ r/g/b plus a separate dimmer level.
+
+    pywizlight turns RGB magnitude into saturation and mixes the white LEDs.
+    Folding brightness into RGB therefore reads as a colour change. Colour is
+    sent at full scale; `brightness` is only the bulb dimmer.
+    """
     h = (hue_deg % 360) / 360.0
     s = max(0.0, min(1.0, saturation))
-    v = max(0, min(255, brightness)) / 255.0
-    r_f, g_f, b_f = colorsys.hsv_to_rgb(h, s, v)
+    r_f, g_f, b_f = colorsys.hsv_to_rgb(h, s, 1.0)
+    bri = max(0, min(255, int(brightness)))
     return {
         "r":          int(r_f * 255),
         "g":          int(g_f * 255),
         "b":          int(b_f * 255),
-        "brightness": max(0, min(255, brightness)),
+        "brightness": bri,
     }
 
 
@@ -340,6 +347,7 @@ class SpotifySync:
 
         # Beat state
         self._next_beat_s: Optional[float] = None
+        self._beat_flash: float = 0.0
 
         # Bulb rate limiting
         self._last_bulb_send: float = 0.0
@@ -528,12 +536,17 @@ class SpotifySync:
             loudness_max_t   = seg.get("loudness_max_time", seg_dur * 0.1)
 
             seg_elapsed      = max(0.0, position_s - seg_start)
-            attack_ratio     = min(1.0, seg_elapsed / max(0.001, loudness_max_t))
-            # interpolate start → max, then hold at max
+            loudness_end     = seg.get("loudness_end", loudness_max - 14.0)
+            # Attack up to the peak, then fall toward the segment tail so
+            # each note dims instead of holding a flat level.
             if seg_elapsed <= loudness_max_t:
+                attack_ratio = min(1.0, seg_elapsed / max(0.001, loudness_max_t))
                 ld = loudness_start + (loudness_max - loudness_start) * attack_ratio
             else:
-                ld = loudness_max
+                release_len = max(0.001, seg_dur - loudness_max_t)
+                rel = min(1.0, (seg_elapsed - loudness_max_t) / release_len)
+                rel = rel ** 0.55
+                ld = loudness_max + (loudness_end - loudness_max) * rel
 
             target_bri = loudness_to_brightness(ld)
         else:
@@ -551,9 +564,13 @@ class SpotifySync:
             target_hue = mood_to_hue(valence, energy)
 
         # ── Beat pulse ───────────────────────────────────────────────
+        # Hold the flash across a few frames. A one-tick bump is eaten by
+        # the send rate limit, so beats never showed up as a brighter hit.
+        self._beat_flash *= 0.62
         if self._next_beat_s and position_s >= self._next_beat_s:
-            target_bri = min(255, target_bri + self.BEAT_BOOST)
+            self._beat_flash = 1.0
             self._next_beat_s = next_beat_after(beats, self._next_beat_s + 0.01)
+        target_bri = int(target_bri + (255 - target_bri) * 0.9 * self._beat_flash)
 
         # ── Smooth transitions ───────────────────────────────────────
         # Hue — ease slowly (mood shifts are gradual)
@@ -565,8 +582,9 @@ class SpotifySync:
         # Saturation — tied to energy, very stable
         self._sat += (0.45 + energy * 0.55 - self._sat) * 0.08
 
-        # Brightness — fast response (music is fast)
-        self._bri = int(self._bri + (target_bri - self._bri) * 0.45)
+        # Brightness — snap toward peaks, fall quickly enough to see the dip
+        bri_k = 0.82 if target_bri >= self._bri else 0.58
+        self._bri = int(self._bri + (target_bri - self._bri) * bri_k)
 
         # ── Rate limit ───────────────────────────────────────────────
         now = time.time()
@@ -598,8 +616,20 @@ class SpotifySync:
 
         self._sat += (0.45 + energy * 0.52 - self._sat) * 0.12
 
-        target_bri = int(65 + 165 * (0.5 + 0.5 * math.sin(position_s * 2.6)))
-        self._bri = int(self._bri + (target_bri - self._bri) * 0.5)
+        # No per-note analysis: pulse on an estimated beat and spend most of
+        # the beat dim, so the lamp dips instead of glowing at one level.
+        bpm = float(features.get("tempo") or 108.0)
+        bpm = max(70.0, min(180.0, bpm))
+        beat_hz = bpm / 60.0
+        phase = (position_s * beat_hz) % 1.0
+        env = math.exp(-phase * (3.4 + 2.2 * (1.0 - energy)))
+        if int(position_s * beat_hz) % 4 == 3:
+            env *= 0.32
+        floor = int(28 + 18 * (1.0 - energy))
+        ceil = int(200 + 55 * energy)
+        target_bri = int(floor + (ceil - floor) * env)
+        bri_k = 0.85 if target_bri >= self._bri else 0.7
+        self._bri = int(self._bri + (target_bri - self._bri) * bri_k)
 
         now = time.time()
         if now - self._last_bulb_send < self.MIN_BULB_GAP_S:

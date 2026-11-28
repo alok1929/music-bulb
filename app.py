@@ -102,7 +102,7 @@ class BulbyApp(rumps.App):
 
         if _MIC_AVAILABLE:
             self._mic_item = rumps.MenuItem(
-                "🎤  Sync with microphone",
+                "🎤  Music & speech (mic)",
                 callback=self._toggle_mic,
             )
         else:
@@ -212,7 +212,7 @@ class BulbyApp(rumps.App):
             self._start_merge_sender()
         self._mic_sync.start()
         self._mic_active = True
-        self._mic_item.title = "🎤  Mic sync: ON ✓"
+        self._mic_item.title = "🎤  Music & speech: ON ✓"
         self.timer.stop()
 
     def _stop_mic(self):
@@ -224,7 +224,7 @@ class BulbyApp(rumps.App):
             self._mic_sync.stop()
             self._mic_sync = None
         self._mic_active = False
-        self._mic_item.title = "🎤  Sync with microphone"
+        self._mic_item.title = "🎤  Music & speech (mic)"
         if not self._spotify_active:
             self.timer.start()
             self._update_status()

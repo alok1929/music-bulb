@@ -28,6 +28,11 @@ env/
 *.swp
 *.swo
 
+# CPU models downloaded on first listen (Silero VAD, YAMNet)
+models/*.onnx
+models/*.tflite
+models/*.part
+
 # pytest / coverage
 .pytest_cache/
 .coverage
